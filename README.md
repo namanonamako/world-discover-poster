@@ -33,7 +33,7 @@ IFTTT や外部収集サーバーに依存せず、GitHub Actions と GitHub Pag
    - `google-github-actions/get-secretmanager-secrets` で `${GCP_PROJECT_ID}/VRC_PROXY_TOKENS` を取得し、`jq` で JSON 内の `.API_AUTH_TOKEN` を抽出、`::add-mask::` でログマスクした上で `steps.proxy_token.outputs.vrc_proxy_auth_token` に設定します。
    - 認証・取得直後（`always() && steps.gcp_auth.outcome == 'success'`）に、`GOOGLE_GHA_CREDS_PATH`・`GOOGLE_APPLICATION_CREDENTIALS`・`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` が指すファイル（および `.credential_source.file`）と `${GITHUB_WORKSPACE}/gha-creds-*.json` を削除し、これらの環境変数を空文字へリセットします。
 3. **X 投稿収集・解析（`node src/collect.js`）**
-   - `work/posterState.json` の `lastTweetId`（未設定時、または `RESET_LAST_TWEET_ID=true` 指定時は直近24時間）を基準に Weir API（`POST https://api.weirapp.io/v1/x/search`）で対象投稿を検索します（`RESET_LAST_TWEET_ID=true` 時は保存済み `lastTweetId` を無視し、`worldCache` のみ維持します）。
+   - `work/posterState.json` の `lastTweetId`（未設定時、または `RESET_LAST_TWEET_ID=true` 指定時は直近24時間）を基準に Weir API（`POST https://api.weirapp.io/v1/x/search`）で対象投稿を検索します（デフォルトは最新1ページ・最大50件まで取得し、余分なページネーションによるクレジット消費を抑止。`RESET_LAST_TWEET_ID=true` 時は保存済み `lastTweetId` を無視し、`worldCache` のみ維持します）。
    - `BLACKLIST` 照合およびスパム判定（ハッシュタグ5個以上を除外）を行います。
    - `src/world-id-extractor.js` と `src/url-expander.js` により、直リンクや短縮 URL を安全に展開してワールド ID（`wrld_...`）を抽出します。
    - `src/vrchat-client.js` の `resolveProxyAuthToken()` が `VRC_PROXY_AUTH_TOKEN`（優先）または `VRC_PROXY_TOKENS` JSON 内の `API_AUTH_TOKEN` から認証トークンを解決します。`VRC_PROXY_URL` と認証トークンが両方有効な場合のみ、`vrc-api-proxy` に問い合わせて Quest 対応を自動判定します（判定結果は `worldCache` に7日間キャッシュ）。
@@ -103,7 +103,7 @@ npm run collect   # node src/collect.js
 # ポスター画像生成・合成を実行
 npm start         # node app.js（Puppeteer の詳細ログを出す場合は DEBUG_PUPPETEER=true を指定）
 
-# ユニットテストの実行（tests/*.test.js の全7スイート・35テストを実行）
+# ユニットテストの実行（tests/*.test.js の全7スイート・36テストを実行）
 npm test          # node --test tests/*.test.js
 ```
 

@@ -2,7 +2,7 @@ const { parseRetryAfterSeconds, sanitizeConsoleText } = require("./utils");
 
 const DEFAULT_BASE_URL = "https://api.weirapp.io";
 const DEFAULT_LIMIT = 50;
-const DEFAULT_MAX_PAGES = 2;
+const DEFAULT_MAX_PAGES = 1;
 const MAX_RETRY_WAIT_SECONDS = 60;
 
 class WeirClient {
@@ -31,7 +31,7 @@ class WeirClient {
    * @param {number} [params.limit=50]
    * @param {string | null} [params.sinceId=null]
    * @param {string | null} [params.since=null]
-   * @param {number} [params.maxPages=2]
+   * @param {number} [params.maxPages=1]
    * @returns {Promise<Array<object>>}
    */
   async searchPosts({
@@ -42,6 +42,8 @@ class WeirClient {
     since = null,
     maxPages = DEFAULT_MAX_PAGES,
   }) {
+    const effectiveLimit =
+      Number.isInteger(limit) && limit >= 1 ? limit : DEFAULT_LIMIT;
     const effectiveMaxPages =
       Number.isInteger(maxPages) && maxPages >= 1 ? maxPages : DEFAULT_MAX_PAGES;
     const posts = [];
@@ -51,7 +53,7 @@ class WeirClient {
       const payload = {
         query,
         sort,
-        limit,
+        limit: effectiveLimit,
       };
       if (sinceId) {
         payload.sinceId = sinceId;
@@ -71,9 +73,11 @@ class WeirClient {
         break;
       }
       if (page === effectiveMaxPages) {
-        console.warn(
-          `Weir API pagination reached maxPages (${effectiveMaxPages}); remaining results may be truncated.`
-        );
+        if (pageItems.length >= effectiveLimit) {
+          console.warn(
+            `Weir API pagination reached maxPages (${effectiveMaxPages}); remaining results may be truncated.`
+          );
+        }
         break;
       }
       cursor = nextCursor;
