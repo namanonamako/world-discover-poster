@@ -113,7 +113,7 @@ describe("collectWorldIntroductions", () => {
     ]);
 
     assert.deepEqual(vrcCalls, [worldIdQuest]);
-    assert.equal(receivedSearchParams.maxPages, 2);
+    assert.equal(receivedSearchParams.maxPages, 1);
     assert.equal(receivedSearchParams.limit, 50);
     assert.equal(result.nextState.lastTweetId, "500");
     assert.equal(result.nextState.worldCache[worldIdQuest].hasQuest, true);

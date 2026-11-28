@@ -1,4 +1,4 @@
-const { describe, it } = require("node:test");
+const { describe, it, mock } = require("node:test");
 const assert = require("node:assert/strict");
 const { WeirClient } = require("../src/weir-client");
 const { parseRetryAfterSeconds } = require("../src/utils");
@@ -56,7 +56,7 @@ describe("WeirClient & parseRetryAfterSeconds", () => {
     assert.equal(capturedBodies[1].cursor, "cursor_1");
   });
 
-  it("stops pagination when cursor repeats or default maxPages (2) is reached", async () => {
+  it("stops pagination when cursor repeats or default maxPages (1) is reached", async () => {
     let repeatCalls = 0;
     const repeatClient = new WeirClient({
       apiKey: "weir_live_secret",
@@ -74,12 +74,10 @@ describe("WeirClient & parseRetryAfterSeconds", () => {
     assert.equal(repeatPosts.length, 2);
 
     let defaultMaxCalls = 0;
-    const defaultBodies = [];
     const defaultClient = new WeirClient({
       apiKey: "weir_live_secret",
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async () => {
         defaultMaxCalls++;
-        defaultBodies.push(JSON.parse(init.body));
         return new Response(
           JSON.stringify({ data: [{ id: String(defaultMaxCalls) }], meta: { nextCursor: `c_${defaultMaxCalls}` } }),
           { status: 200 }
@@ -88,9 +86,96 @@ describe("WeirClient & parseRetryAfterSeconds", () => {
     });
 
     const defaultPosts = await defaultClient.searchPosts({ query: "test" });
-    assert.equal(defaultMaxCalls, 2);
-    assert.equal(defaultPosts.length, 2);
-    assert.equal(defaultBodies[1].cursor, "c_1");
+    assert.equal(defaultMaxCalls, 1);
+    assert.equal(defaultPosts.length, 1);
+
+    let explicitMaxCalls = 0;
+    const explicitBodies = [];
+    const explicitClient = new WeirClient({
+      apiKey: "weir_live_secret",
+      fetchImpl: async (_url, init) => {
+        explicitMaxCalls++;
+        explicitBodies.push(JSON.parse(init.body));
+        return new Response(
+          JSON.stringify({ data: [{ id: String(explicitMaxCalls) }], meta: { nextCursor: `c_${explicitMaxCalls}` } }),
+          { status: 200 }
+        );
+      },
+    });
+
+    const explicitPosts = await explicitClient.searchPosts({ query: "test", maxPages: 2 });
+    assert.equal(explicitMaxCalls, 2);
+    assert.equal(explicitPosts.length, 2);
+    assert.equal(explicitBodies[1].cursor, "c_1");
+  });
+
+  it("logs truncation warning only when pageItems reaches effectiveLimit and handles empty/invalid bounds", async () => {
+    const warnMock = mock.method(console, "warn", () => {});
+    try {
+      // 1. limit=2 で 2件 + nextCursor あり -> 警告が出る
+      const fullClient = new WeirClient({
+        apiKey: "weir_live_secret",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ data: [{ id: "1" }, { id: "2" }], meta: { nextCursor: "c_next" } }),
+            { status: 200 }
+          ),
+      });
+      await fullClient.searchPosts({ query: "test", limit: 2 });
+      assert.equal(warnMock.mock.callCount(), 1);
+      assert.match(warnMock.mock.calls[0].arguments[0], /reached maxPages \(1\)/);
+
+      // 2. limit=50 (デフォルト) で 1件 + nextCursor あり -> 警告は出ない
+      warnMock.mock.resetCalls();
+      const partialClient = new WeirClient({
+        apiKey: "weir_live_secret",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ data: [{ id: "1" }], meta: { nextCursor: "c_next" } }),
+            { status: 200 }
+          ),
+      });
+      await partialClient.searchPosts({ query: "test" });
+      assert.equal(warnMock.mock.callCount(), 0);
+
+      // 3. maxPages=2 でも 1ページ目が空なら 1回で終了し警告も出ない
+      let emptyCalls = 0;
+      const emptyClient = new WeirClient({
+        apiKey: "weir_live_secret",
+        fetchImpl: async () => {
+          emptyCalls++;
+          return new Response(
+            JSON.stringify({ data: [], meta: { nextCursor: "c_next" } }),
+            { status: 200 }
+          );
+        },
+      });
+      const emptyPosts = await emptyClient.searchPosts({ query: "test", maxPages: 2 });
+      assert.equal(emptyCalls, 1);
+      assert.equal(emptyPosts.length, 0);
+      assert.equal(warnMock.mock.callCount(), 0);
+
+      // 4. maxPages や limit に不正値が渡された場合はデフォルト値 (1 / 50) にフォールバックする
+      const invalidPayloads = [];
+      const fallbackClient = new WeirClient({
+        apiKey: "weir_live_secret",
+        fetchImpl: async (_url, init) => {
+          invalidPayloads.push(JSON.parse(init.body));
+          return new Response(
+            JSON.stringify({ data: [{ id: "1" }], meta: { nextCursor: "c_next" } }),
+            { status: 200 }
+          );
+        },
+      });
+      await fallbackClient.searchPosts({ query: "test", limit: Number.NaN, maxPages: 0 });
+      await fallbackClient.searchPosts({ query: "test", limit: 0, maxPages: Number.NaN });
+      assert.equal(invalidPayloads.length, 2);
+      assert.equal(invalidPayloads[0].limit, 50);
+      assert.equal(invalidPayloads[1].limit, 50);
+      assert.equal(warnMock.mock.callCount(), 0);
+    } finally {
+      warnMock.mock.restore();
+    }
   });
 
   it("retries on 429 and network/parse errors", async () => {

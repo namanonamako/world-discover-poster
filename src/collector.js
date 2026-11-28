@@ -88,7 +88,7 @@ function sortPostsLatestFirst(posts) {
  * @param {string[]} [options.blackList=[]]
  * @param {string} [options.query=DEFAULT_SEARCH_QUERY]
  * @param {number} [options.limit=50]
- * @param {number} [options.maxPages=2]
+ * @param {number} [options.maxPages=1]
  * @param {number} [options.now=Date.now()]
  * @returns {Promise<{ posterData: { pcWorlds: Array<{ url: string, worldId: string }>, questWorlds: Array<{ url: string, worldId: string }> }, nextState: object, stats: object }>}
  */
