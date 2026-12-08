@@ -40,11 +40,27 @@ jobs:
           PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true npm ci
 
       - name: Install multilingual fonts and locales
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
-          APT_OPTS=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3)
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y --no-install-recommends fonts-noto-cjk fonts-noto-color-emoji language-pack-ja language-pack-zh-hans language-pack-ko
+          APT_OPTS=(-o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0 -o DPkg::Lock::Timeout=60)
+          run_apt_with_retry() {
+            local max_attempts=3
+            local attempt=1
+            while true; do
+              if sudo timeout --kill-after=15 180 env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return 1
+              fi
+              echo "apt-get $* failed or timed out (attempt ${attempt}/${max_attempts}). Retrying in 10s..." >&2
+              sudo dpkg --configure -a || true
+              sleep 10
+              attempt=$((attempt + 1))
+            done
+          }
+          run_apt_with_retry update
+          run_apt_with_retry install -y --no-install-recommends fonts-noto-cjk fonts-noto-color-emoji language-pack-ja language-pack-zh-hans language-pack-ko
           sudo locale-gen ja_JP.UTF-8 zh_CN.UTF-8 ko_KR.UTF-8
           sudo update-locale LANG=ja_JP.UTF-8
           echo "LANG=ja_JP.UTF-8" >> "$GITHUB_ENV"
@@ -146,6 +162,13 @@ jobs:
             echo "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="
             echo "GOOGLE_GHA_CREDS_PATH="
           } >> "$GITHUB_ENV"
+
+      - name: Add random jitter before Weir API request
+        if: ${{ github.event_name == 'repository_dispatch' }}
+        run: |
+          JITTER_SEC=$(( (RANDOM % 61) + 15 ))
+          echo "Sleeping ${JITTER_SEC}s to avoid top-of-hour rate-limit spikes..."
+          sleep "$JITTER_SEC"
 
       - name: Collect world introductions from Weir
         env:
