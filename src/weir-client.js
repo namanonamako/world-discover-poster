@@ -3,7 +3,50 @@ const { parseRetryAfterSeconds, sanitizeConsoleText } = require("./utils");
 const DEFAULT_BASE_URL = "https://api.weirapp.io";
 const DEFAULT_LIMIT = 50;
 const DEFAULT_MAX_PAGES = 1;
-const MAX_RETRY_WAIT_SECONDS = 60;
+const DEFAULT_MAX_RETRIES = 5;
+const DEFAULT_MAX_RETRY_WAIT_SECONDS = 180;
+const DEFAULT_MAX_TOTAL_WAIT_SECONDS = 420;
+const DEFAULT_JITTER_MAX_SECONDS = 15;
+const DEFAULT_RATE_LIMIT_FALLBACK_BASE_SECONDS = 15;
+
+/**
+ * リトライ待機へ加算するランダムジッター秒数を算出する
+ * @param {number} maxSeconds
+ * @param {() => number} randomFn
+ * @returns {number}
+ */
+function computeJitterSeconds(maxSeconds, randomFn) {
+  if (!Number.isFinite(maxSeconds) || maxSeconds <= 0) {
+    return 0;
+  }
+  const raw = Number(randomFn());
+  const clamped = Number.isFinite(raw) ? Math.min(Math.max(raw, 0), 1) : 0;
+  return Math.round(clamped * maxSeconds);
+}
+
+/**
+ * ログ出力用にレート制限関連のレスポンスヘッダーを整形する
+ * @param {Headers} headers
+ * @returns {string}
+ */
+function formatRateLimitHeaders(headers) {
+  if (!headers || typeof headers.get !== "function") {
+    return "";
+  }
+  const entries = [];
+  const headerKeys = [
+    ["Retry-After", "Retry-After"],
+    ["x-ratelimit-remaining", "remaining"],
+    ["x-ratelimit-reset", "reset"],
+  ];
+  for (const [headerName, label] of headerKeys) {
+    const value = headers.get(headerName);
+    if (value !== null && value !== "") {
+      entries.push(`${label}=${sanitizeConsoleText(String(value).slice(0, 64))}`);
+    }
+  }
+  return entries.length > 0 ? ` (${entries.join(", ")})` : "";
+}
 
 class WeirClient {
   /**
@@ -12,6 +55,11 @@ class WeirClient {
    * @param {string} [options.baseUrl="https://api.weirapp.io"]
    * @param {typeof fetch} [options.fetchImpl=fetch]
    * @param {(ms: number) => Promise<void>} [options.sleepFn]
+   * @param {number} [options.maxRetries=5]
+   * @param {number} [options.maxRetryWaitSeconds=180]
+   * @param {number} [options.maxTotalWaitSeconds=420]
+   * @param {number} [options.jitterMaxSeconds=15]
+   * @param {() => number} [options.randomFn=Math.random]
    */
   constructor(options = {}) {
     this.apiKey = (options.apiKey || "").trim();
@@ -21,6 +69,29 @@ class WeirClient {
     this.baseUrl = (options.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.sleepFn = options.sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.maxRetries =
+      Number.isInteger(options.maxRetries) && options.maxRetries >= 0
+        ? options.maxRetries
+        : DEFAULT_MAX_RETRIES;
+    this.maxRetryWaitSeconds =
+      typeof options.maxRetryWaitSeconds === "number" &&
+      Number.isFinite(options.maxRetryWaitSeconds) &&
+      options.maxRetryWaitSeconds >= 0
+        ? options.maxRetryWaitSeconds
+        : DEFAULT_MAX_RETRY_WAIT_SECONDS;
+    this.maxTotalWaitSeconds =
+      typeof options.maxTotalWaitSeconds === "number" &&
+      Number.isFinite(options.maxTotalWaitSeconds) &&
+      options.maxTotalWaitSeconds >= 0
+        ? options.maxTotalWaitSeconds
+        : DEFAULT_MAX_TOTAL_WAIT_SECONDS;
+    this.jitterMaxSeconds =
+      typeof options.jitterMaxSeconds === "number" &&
+      Number.isFinite(options.jitterMaxSeconds) &&
+      options.jitterMaxSeconds >= 0
+        ? options.jitterMaxSeconds
+        : DEFAULT_JITTER_MAX_SECONDS;
+    this.randomFn = typeof options.randomFn === "function" ? options.randomFn : Math.random;
   }
 
   /**
@@ -87,13 +158,28 @@ class WeirClient {
   }
 
   /**
+   * ジッターと総待機時間予算を考慮してリトライ待機可否と待機秒数を算出する
+   * @param {number} baseWaitSec
+   * @param {number} totalWaitedSec
+   * @returns {number | null}
+   */
+  resolveRetryWaitSeconds(baseWaitSec, totalWaitedSec) {
+    const remainingBudget = this.maxTotalWaitSeconds - totalWaitedSec;
+    if (baseWaitSec > remainingBudget) {
+      return null;
+    }
+    const jitterSec = computeJitterSeconds(this.jitterMaxSeconds, this.randomFn);
+    return Math.min(baseWaitSec + jitterSec, remainingBudget);
+  }
+
+  /**
    * 単一ページの検索リクエストをリトライ制御付きで実行する
    * @param {object} payload
    * @returns {Promise<object>}
    */
   async requestSearch(payload) {
-    const maxRetries = 3;
     let attempt = 0;
+    let totalWaitedSec = 0;
 
     while (true) {
       let response;
@@ -122,30 +208,43 @@ class WeirClient {
         }
       } catch (error) {
         attempt++;
-        if (attempt <= maxRetries) {
-          const backoffSec = Math.min(2 ** attempt, MAX_RETRY_WAIT_SECONDS);
-          console.warn(
-            `Weir API network/parse error (${error.name || "Error"}). Retrying in ${backoffSec}s (attempt ${attempt}/${maxRetries})...`
-          );
-          await this.sleepFn(backoffSec * 1000);
-          continue;
+        if (attempt <= this.maxRetries) {
+          const baseWaitSec = Math.min(2 ** attempt, this.maxRetryWaitSeconds);
+          const waitSec = this.resolveRetryWaitSeconds(baseWaitSec, totalWaitedSec);
+          if (waitSec !== null) {
+            totalWaitedSec += waitSec;
+            console.warn(
+              `Weir API network/parse error (${sanitizeConsoleText(error?.name || "Error")}). Retrying in ${waitSec}s (attempt ${attempt}/${this.maxRetries})...`
+            );
+            await this.sleepFn(waitSec * 1000);
+            continue;
+          }
         }
         throw new Error(`Weir API request failed after ${attempt} attempts: ${error.message}`);
       }
 
       attempt++;
-      if ((response.status === 429 || response.status >= 500) && attempt <= maxRetries) {
-        const waitSec = parseRetryAfterSeconds(
+      if ((response.status === 429 || response.status >= 500) && attempt <= this.maxRetries) {
+        const fallbackSec =
+          response.status === 429
+            ? DEFAULT_RATE_LIMIT_FALLBACK_BASE_SECONDS * 2 ** (attempt - 1)
+            : 2 ** attempt;
+        const baseWaitSec = parseRetryAfterSeconds(
           response.headers.get("Retry-After"),
-          2 ** attempt,
-          MAX_RETRY_WAIT_SECONDS
+          fallbackSec,
+          this.maxRetryWaitSeconds
         );
-        await response.body?.cancel?.().catch(() => {});
-        console.warn(
-          `Weir API returned HTTP ${response.status}. Retrying in ${waitSec}s (attempt ${attempt}/${maxRetries})...`
-        );
-        await this.sleepFn(waitSec * 1000);
-        continue;
+        const waitSec = this.resolveRetryWaitSeconds(baseWaitSec, totalWaitedSec);
+        if (waitSec !== null) {
+          const headerInfo = formatRateLimitHeaders(response.headers);
+          await response.body?.cancel?.().catch(() => {});
+          totalWaitedSec += waitSec;
+          console.warn(
+            `Weir API returned HTTP ${response.status}${headerInfo}. Retrying in ${waitSec}s (attempt ${attempt}/${this.maxRetries})...`
+          );
+          await this.sleepFn(waitSec * 1000);
+          continue;
+        }
       }
 
       let errorCode = "";
@@ -165,4 +264,8 @@ module.exports = {
   WeirClient,
   DEFAULT_LIMIT,
   DEFAULT_MAX_PAGES,
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_MAX_RETRY_WAIT_SECONDS,
+  DEFAULT_MAX_TOTAL_WAIT_SECONDS,
+  DEFAULT_JITTER_MAX_SECONDS,
 };

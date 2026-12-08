@@ -103,7 +103,7 @@ npm run collect   # node src/collect.js
 # ポスター画像生成・合成を実行
 npm start         # node app.js（Puppeteer の詳細ログを出す場合は DEBUG_PUPPETEER=true を指定）
 
-# ユニットテストの実行（tests/*.test.js の全7スイート・36テストを実行）
+# ユニットテストの実行（tests/*.test.js の全7スイート・39テストを実行）
 npm test          # node --test tests/*.test.js
 ```
 

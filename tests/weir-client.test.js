@@ -183,6 +183,7 @@ describe("WeirClient & parseRetryAfterSeconds", () => {
     const slept = [];
     const client = new WeirClient({
       apiKey: "weir_live_secret",
+      jitterMaxSeconds: 0,
       sleepFn: async (ms) => slept.push(ms),
       fetchImpl: async () => {
         attempts++;
@@ -200,6 +201,105 @@ describe("WeirClient & parseRetryAfterSeconds", () => {
     assert.equal(posts.length, 1);
     assert.equal(attempts, 3);
     assert.deepEqual(slept, [3000, 4000]);
+  });
+
+  it("honors Retry-After above 60s with jitter, uses 429 fallback backoff, and logs rate limit headers", async () => {
+    const warnMock = mock.method(console, "warn", () => {});
+    try {
+      let attempts = 0;
+      const slept = [];
+      const client = new WeirClient({
+        apiKey: "weir_live_secret",
+        randomFn: () => 0.5, // デフォルト jitterMaxSeconds=15 -> +8s
+        sleepFn: async (ms) => slept.push(ms),
+        fetchImpl: async () => {
+          attempts++;
+          if (attempts === 1) {
+            return new Response(
+              JSON.stringify({ error: { code: "rate_limit_exceeded" } }),
+              { status: 429, headers: { "Retry-After": "120", "x-ratelimit-remaining": "0" } }
+            );
+          }
+          if (attempts === 2) {
+            return new Response(
+              JSON.stringify({ error: { code: "rate_limit_exceeded" } }),
+              { status: 429 }
+            );
+          }
+          if (attempts === 3) {
+            return new Response("upstream error", {
+              status: 503,
+              headers: { "Retry-After": "10" },
+            });
+          }
+          return new Response(JSON.stringify({ data: [{ id: "42" }], meta: {} }), { status: 200 });
+        },
+      });
+
+      const posts = await client.searchPosts({ query: "test" });
+      assert.equal(posts.length, 1);
+      assert.equal(attempts, 4);
+      // 1回目: Retry-After=120 + 8 = 128s
+      // 2回目: ヘッダ無し 429 フォールバック (15 * 2^(2-1) = 30s) + 8 = 38s
+      // 3回目: 503 Retry-After=10 + 8 = 18s
+      assert.deepEqual(slept, [128000, 38000, 18000]);
+      assert.match(warnMock.mock.calls[0].arguments[0], /Retry-After=120, remaining=0/);
+    } finally {
+      warnMock.mock.restore();
+    }
+  });
+
+  it("recovers after 5 retries on 429 when within total wait budget", async () => {
+    let attempts = 0;
+    const slept = [];
+    const client = new WeirClient({
+      apiKey: "weir_live_secret",
+      randomFn: () => 0.4, // +6s
+      sleepFn: async (ms) => slept.push(ms),
+      fetchImpl: async () => {
+        attempts++;
+        if (attempts <= 5) {
+          return new Response(
+            JSON.stringify({ error: { code: "rate_limit_exceeded" } }),
+            { status: 429, headers: { "Retry-After": "60" } }
+          );
+        }
+        return new Response(JSON.stringify({ data: [{ id: "99" }], meta: {} }), { status: 200 });
+      },
+    });
+
+    const posts = await client.searchPosts({ query: "test" });
+    assert.equal(posts.length, 1);
+    assert.equal(attempts, 6);
+    assert.deepEqual(slept, [66000, 66000, 66000, 66000, 66000]);
+  });
+
+  it("stops retrying when Retry-After exceeds remaining total wait budget", async () => {
+    let attempts = 0;
+    const slept = [];
+    const client = new WeirClient({
+      apiKey: "weir_live_secret",
+      maxRetries: 5,
+      maxRetryWaitSeconds: 180,
+      maxTotalWaitSeconds: 200,
+      jitterMaxSeconds: 0,
+      sleepFn: async (ms) => slept.push(ms),
+      fetchImpl: async () => {
+        attempts++;
+        return new Response(
+          JSON.stringify({ error: { code: "rate_limit_exceeded" } }),
+          { status: 429, headers: { "Retry-After": "120" } }
+        );
+      },
+    });
+
+    await assert.rejects(
+      () => client.searchPosts({ query: "test" }),
+      /Weir API returned HTTP 429 \(rate_limit_exceeded\)/
+    );
+    // 1回目(120s待機) -> 2回目(残予算80s < base120s のため待機せず即終了)
+    assert.equal(attempts, 2);
+    assert.deepEqual(slept, [120000]);
   });
 
   it("does not leak apiKey in thrown errors", async () => {
