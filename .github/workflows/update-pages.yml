@@ -10,6 +10,11 @@ on:
         type: boolean
         required: false
         default: false
+      debug_diagnostics:
+        description: 'Weir API の無料診断情報 (/v1/limits, /v1/usage) を正常時にもログ・Summary 出力する'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -177,6 +182,7 @@ jobs:
           VRC_PROXY_AUTH_TOKEN: ${{ secrets.VRC_PROXY_AUTH_TOKEN || steps.proxy_token.outputs.vrc_proxy_auth_token }}
           BLACKLIST: ${{ vars.BLACKLIST }}
           RESET_LAST_TWEET_ID: ${{ github.event_name == 'workflow_dispatch' && (inputs.reset_last_tweet_id == true || inputs.reset_last_tweet_id == 'true') }}
+          WEIR_DEBUG_DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && (inputs.debug_diagnostics == true || inputs.debug_diagnostics == 'true') }}
         run: node src/collect.js
 
       - name: Generate poster images

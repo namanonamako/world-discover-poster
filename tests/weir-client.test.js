@@ -302,12 +302,22 @@ describe("WeirClient & parseRetryAfterSeconds", () => {
     assert.deepEqual(slept, [120000]);
   });
 
-  it("does not leak apiKey in thrown errors", async () => {
+  it("does not leak apiKey in thrown errors or diagnostics", async () => {
     const secret = "weir_live_super_secret_12345";
     const client = new WeirClient({
       apiKey: secret,
       fetchImpl: async () =>
-        new Response(JSON.stringify({ error: { code: "unauthorized" } }), { status: 401 }),
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "unauthorized",
+              message: `Invalid key ${secret} provided`,
+              retryable: false,
+            },
+            meta: { requestId: `req_${secret}` },
+          }),
+          { status: 401, headers: { "x-request-id": `hdr_${secret}` } }
+        ),
     });
 
     await assert.rejects(
@@ -315,8 +325,185 @@ describe("WeirClient & parseRetryAfterSeconds", () => {
       (err) => {
         assert.match(err.message, /HTTP 401/);
         assert.equal(err.message.includes(secret), false);
+        assert.equal(JSON.stringify(err.weirDiagnostics).includes(secret), false);
+        assert.match(err.weirDiagnostics.message, /Invalid key \*\*\* provided/);
         return true;
       }
     );
+  });
+
+  it("logs standard ratelimit-* headers and details.reason, and skips retry when Retry-After exceeds remaining budget", async () => {
+    const warnMock = mock.method(console, "warn", () => {});
+    try {
+      let attempts = 0;
+      const slept = [];
+      const client = new WeirClient({
+        apiKey: "weir_live_secret",
+        maxRetries: 5,
+        maxRetryWaitSeconds: 180,
+        maxTotalWaitSeconds: 420,
+        jitterMaxSeconds: 0,
+        sleepFn: async (ms) => slept.push(ms),
+        fetchImpl: async () => {
+          attempts++;
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "rate_limit_exceeded",
+                message: "Free tier X capacity is currently exhausted.",
+                retryable: true,
+                details: { reason: "free_capacity", retryAfterSeconds: 900 },
+              },
+              meta: { requestId: "req_01TEST" },
+            }),
+            {
+              status: 429,
+              headers: {
+                "Retry-After": "900",
+                "ratelimit-limit": "30",
+                "ratelimit-remaining": "28",
+                "ratelimit-reset": "1800000060",
+                "x-request-id": "req_01TEST",
+              },
+            }
+          );
+        },
+      });
+
+      await assert.rejects(
+        () => client.searchPosts({ query: "test" }),
+        (err) => {
+          assert.match(err.message, /Weir API returned HTTP 429 \(rate_limit_exceeded\) \[reason=free_capacity\]/);
+          assert.equal(err.weirDiagnostics.status, 429);
+          assert.equal(err.weirDiagnostics.code, "rate_limit_exceeded");
+          assert.equal(err.weirDiagnostics.reason, "free_capacity");
+          assert.equal(err.weirDiagnostics.retryable, true);
+          assert.equal(err.weirDiagnostics.retryAfterSeconds, 900);
+          assert.equal(err.weirDiagnostics.requestId, "req_01TEST");
+          assert.equal(err.weirDiagnostics.headers.limit, "30");
+          assert.equal(err.weirDiagnostics.headers.remaining, "28");
+          assert.equal(err.weirDiagnostics.headers.reset, "1800000060");
+          return true;
+        }
+      );
+
+      // Retry-After=900 > 残予算420 のため、無駄な180s早期リトライをせず1回で即終了すること
+      assert.equal(attempts, 1);
+      assert.deepEqual(slept, []);
+      assert.equal(warnMock.mock.callCount(), 1);
+      assert.match(
+        warnMock.mock.calls[0].arguments[0],
+        /reason=free_capacity.*limit=30, remaining=28.*Server Retry-After \(900s\) exceeds remaining wait budget \(420s\)/
+      );
+    } finally {
+      warnMock.mock.restore();
+    }
+  });
+
+  it("does not retry when error.retryable is explicitly false", async () => {
+    let attempts = 0;
+    const slept = [];
+    const client = new WeirClient({
+      apiKey: "weir_live_secret",
+      sleepFn: async (ms) => slept.push(ms),
+      fetchImpl: async () => {
+        attempts++;
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "rate_limit_exceeded",
+              message: "Not retryable",
+              retryable: false,
+              details: { reason: "usage_capped" },
+            },
+          }),
+          { status: 429, headers: { "Retry-After": "10" } }
+        );
+      },
+    });
+
+    await assert.rejects(
+      () => client.searchPosts({ query: "test" }),
+      /Weir API returned HTTP 429 \(rate_limit_exceeded\) \[reason=usage_capped\]/
+    );
+    assert.equal(attempts, 1);
+    assert.deepEqual(slept, []);
+  });
+
+  it("fetches allowlisted account diagnostics from /v1/limits and /v1/usage safely", async () => {
+    const client = new WeirClient({
+      apiKey: "weir_live_secret",
+      fetchImpl: async (url) => {
+        if (url.endsWith("/v1/limits")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                tier: "free",
+                rateLimitPerMinute: 30,
+                hourlySchedules: false,
+                unexpectedSecretField: "should_not_appear",
+              },
+              meta: { requestId: "req_limits" },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/v1/usage")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                tier: "free",
+                balance: 1930,
+                reserved: 0,
+                available: 1930,
+                freeGrant: {
+                  granted: 5000,
+                  remaining: 1930,
+                  resetsAt: "2027-01-01T00:00:00.000Z",
+                },
+                spendingPaused: false,
+                email: "should_not_appear@example.com",
+              },
+              meta: { requestId: "req_usage" },
+            }),
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const diag = await client.fetchAccountDiagnostics();
+    assert.equal(diag.limits.ok, true);
+    assert.equal(diag.limits.tier, "free");
+    assert.equal(diag.limits.rateLimitPerMinute, 30);
+    assert.equal(diag.limits.unexpectedSecretField, undefined);
+    assert.equal(diag.usage.ok, true);
+    assert.equal(diag.usage.available, 1930);
+    assert.equal(diag.usage.spendingPaused, false);
+    assert.equal(diag.usage.email, undefined);
+    assert.equal(JSON.stringify(diag).includes("should_not_appear"), false);
+  });
+
+  it("handles errors in fetchAccountDiagnostics gracefully without throwing", async () => {
+    const client = new WeirClient({
+      apiKey: "weir_live_secret",
+      fetchImpl: async (url) => {
+        if (url.endsWith("/v1/limits")) {
+          return new Response(
+            JSON.stringify({ error: { code: "unauthorized" }, meta: { requestId: "req_err" } }),
+            { status: 401 }
+          );
+        }
+        throw new TypeError("network down");
+      },
+    });
+
+    const diag = await client.fetchAccountDiagnostics();
+    assert.equal(diag.limits.ok, false);
+    assert.equal(diag.limits.status, 401);
+    assert.equal(diag.limits.code, "unauthorized");
+    assert.equal(diag.usage.ok, false);
+    assert.equal(diag.usage.error, "TypeError");
   });
 });
